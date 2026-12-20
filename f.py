@@ -16,7 +16,6 @@ except ImportError:
 
 
 def load_local_env(filepath=".env"):
-    """自動讀取同資料夾下的 .env 檔"""
     if os.path.exists(filepath):
         with open(filepath, "r", encoding="utf-8") as f:
             for line in f:
@@ -26,8 +25,7 @@ def load_local_env(filepath=".env"):
                     os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
 
 
-def extract_video_id(url: str) -> str:
-    """驗證 YouTube 網址並萃取出 11 碼 Video ID"""
+def extract_video_id(url: str):
     pattern = r"(?:v=|\/|youtu\.be\/|shorts\/)([0-9A-Za-z_-]{11})"
     match = re.search(pattern, url)
     if not match:
@@ -36,7 +34,7 @@ def extract_video_id(url: str) -> str:
 
 
 def _scrape_single_wiki_scam_page(webpage_url: str, risk_roots: str, ignore_words: set) -> set:
-    """從單一維基百科防詐條目完整萃取高風險手法詞彙"""
+    """從單一維基百科防詐條目完整萃取高風險手法詞彙（支援中英混雜）"""
     extracted = set()
     parsed = urllib.parse.urlsplit(webpage_url)
     encoded_path = urllib.parse.quote(parsed.path)
@@ -62,14 +60,18 @@ def _scrape_single_wiki_scam_page(webpage_url: str, risk_roots: str, ignore_word
     ):
         noise.decompose()
 
+    def _is_valid_term(word: str) -> bool:
+        return (
+            2 <= len(word) <= 16
+            and word not in ignore_words
+            and not word.isdigit()
+            and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9+_-]+", word)
+            and re.search(risk_roots, word, re.IGNORECASE)
+        )
+
     for tag in parser_div.find_all(["h2", "h3", "a", "b"]):
         text = tag.get_text(strip=True)
-        if (
-            2 <= len(text) <= 8
-            and text not in ignore_words
-            and re.fullmatch(r"[\u4e00-\u9fff]+", text)
-            and re.search(risk_roots, text)
-        ):
+        if _is_valid_term(text):
             extracted.add(text)
 
     for li in parser_div.find_all("li"):
@@ -77,30 +79,41 @@ def _scrape_single_wiki_scam_page(webpage_url: str, risk_roots: str, ignore_word
         phrases = re.split(r"[、，,：:。；;（）()\[\]\s]+", raw_text)
         for phrase in phrases:
             phrase = phrase.strip()
-            if (
-                2 <= len(phrase) <= 8
-                and phrase not in ignore_words
-                and re.fullmatch(r"[\u4e00-\u9fff]+", phrase)
-                and re.search(risk_roots, phrase)
-            ):
+            if _is_valid_term(phrase):
                 extracted.add(phrase)
 
     return extracted
 
 
 def fetch_external_bad_words() -> list:
-    """純記憶體爬取維基百科防詐詞庫（不寫入本地 JSON 檔），並內建保底防詐詞彙"""
-    word_pool = {
+    """純記憶體爬取維基百科防詐詞庫，並內建多分類保底詞彙（詐騙、推銷、仇恨攻擊）"""
+    scam_words = {
         "飆股", "帶單", "穩賺", "被動收入", "翻倍", "老師帶",
-        "高獲利", "免本金", "日領", "代操", "出金",
-        "加賴", "加Line", "點主頁", "看簡介", "私訊領取", "免費領取"
+        "高獲利", "免本金", "日領", "代操", "出金", "刷單", "空投", "殺豬盤",
+        "加賴", "加Line", "加V", "加TG", "Telegram", "WhatsApp",
+        "點主頁", "看簡介", "私訊領取", "免費領取", "領取資料", "USDT"
     }
+    promo_words = {
+        "代購", "優惠碼", "折扣連結", "私訊報價", "免費試用",
+        "點我連結", "有興趣私", "買一送一", "私訊下單", "限時優惠"
+    }
+    hate_words = {
+        "去死", "垃圾人", "廢物", "腦殘", "白痴", "智障", "滾出", "畜生", "低能"
+    }
+    word_pool = scam_words | promo_words | hate_words
 
     target_urls = [
         "https://zh.wikipedia.org/wiki/網路詐騙",
-        "https://zh.wikipedia.org/wiki/電信詐騙"
+        "https://zh.wikipedia.org/wiki/電信詐騙",
+        "https://zh.wikipedia.org/wiki/殺豬盤",
+        "https://zh.wikipedia.org/wiki/網路釣魚",
+        "https://zh.wikipedia.org/wiki/龐氏騙局"
     ]
-    risk_roots = r"(?:騙|骗|詐|诈|釣|钓|盜|盗|駭|骇|偽|伪|假冒|賭|赌|博|賺|赚|錢|钱|幣|币|股|賴|赖|分期|中獎|中奖|洗錢|洗钱|殺豬|杀猪|龐氏|庞氏)"
+    risk_roots = (
+        r"(?:騙|骗|詐|诈|釣|钓|盜|盗|駭|骇|偽|伪|假冒|賭|赌|博|賺|赚|錢|钱|幣|币|股|賴|赖|"
+        r"分期|中獎|中奖|洗錢|洗钱|殺豬|杀猪|龐氏|庞氏|刷單|刷单|代操|帶單|带单|"
+        r"line|tg|telegram|whatsapp|usdt|加v|crypto|phish|scam)"
+    )
     ignore_words = {
         "網路詐騙", "网络诈骗", "線上詐騙", "线上诈骗", "電信詐騙", "电信诈骗",
         "詐騙集團", "诈骗集团", "防範詐騙", "防范诈骗", "反詐騙", "反诈骗"
@@ -295,10 +308,12 @@ def analyze_and_filter_with_ai_single_call(api_key: str, comments: list, target_
     prompt = (
         "你是一個精準的 YouTube 留言區審查與輿情分析系統。請一次完成兩項任務：\n"
         "【任務一：找出違規留言】\n"
-        "檢查以下留言，挑出語意符合【目標屏蔽關鍵字】的項目（僅需回傳違規項目的編號）：\n"
-        "1. 自動跨繁簡體、外語同義詞與語意概念判斷（如目標為『不尊重faker』或『爛』，出現簡體、嘲諷貶低或同義詞均算符合）。\n"
-        "2. 自動識別詐騙暗號（如『加賴』寫成『➕L1ne』）。\n"
-        "3. 排除誤殺：若網友是在「維護正面立場」、「提醒大家小心詐騙」或「正常客觀討論」，不可列入違規。\n\n"
+        "檢查以下留言，挑出符合【目標屏蔽關鍵字】或屬於下列違規行為的項目（僅需回傳違規項目的編號）：\n"
+        "1. 目標關鍵字語意：自動跨繁簡體、外語同義詞與語意概念判斷（如目標為『不尊重faker』或『爛』，出現簡體、嘲諷貶低或同義詞均算符合）。\n"
+        "2. 詐騙與導流：誘導點擊主頁／連結、加 Line/TG/WhatsApp/微信、宣稱穩賺不賠、代操、刷單、免費領飆股或空投等（含諧音與符號變形，如『➕L1ne』、『加 賴』、『加V』）。\n"
+        "3. 垃圾廣告與推銷：與影片主題無關的賣貨、優惠碼、拉群、機器人重複洗版宣傳。\n"
+        "4. 仇恨、歧視與惡意攻擊：針對個人或特定族群（種族、性別、國籍、宗教、身心障礙等）的侮辱、貶低、煽動對立或惡意人身攻擊。\n"
+        "5. 排除誤殺：若網友是在「維護正面立場」、「提醒大家小心詐騙」、「理性批評影片內容」或「正常客觀討論」，不可列入違規。\n\n"
         "【任務二：生成淨化後輿情摘要】\n"
         "針對其餘正常網友留言，用繁體中文條列式整理出：\n"
         "1. 觀眾對影片的整體情緒與風向\n"
