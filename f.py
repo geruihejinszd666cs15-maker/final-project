@@ -1,0 +1,475 @@
+import os
+import re
+import sys
+import json
+import subprocess
+import urllib.request
+import urllib.parse
+import urllib.error
+
+try:
+    from bs4 import BeautifulSoup
+except ImportError:
+    print("[系統提示] 偵測到缺少 beautifulsoup4，正在自動安裝中...")
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "beautifulsoup4"])
+    from bs4 import BeautifulSoup
+
+
+def load_local_env(filepath=".env"):
+    """自動讀取同資料夾下的 .env 檔"""
+    if os.path.exists(filepath):
+        with open(filepath, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, val = line.split("=", 1)
+                    os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+
+
+def extract_video_id(url: str) -> str:
+    """驗證 YouTube 網址並萃取出 11 碼 Video ID"""
+    pattern = r"(?:v=|\/|youtu\.be\/|shorts\/)([0-9A-Za-z_-]{11})"
+    match = re.search(pattern, url)
+    if not match:
+        raise ValueError("無效的 YouTube 影片網址格式，請確認後重新輸入。")
+    return match.group(1)
+
+
+def _scrape_single_wiki_scam_page(webpage_url: str, risk_roots: str, ignore_words: set) -> set:
+    """從單一維基百科防詐條目完整萃取高風險手法詞彙"""
+    extracted = set()
+    parsed = urllib.parse.urlsplit(webpage_url)
+    encoded_path = urllib.parse.quote(parsed.path)
+    safe_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, encoded_path, "variant=zh-tw", parsed.fragment))
+
+    req = urllib.request.Request(
+        safe_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Accept-Language": "zh-TW,zh;q=0.9"
+        }
+    )
+    html = urllib.request.urlopen(req, timeout=12).read().decode("utf-8")
+    soup = BeautifulSoup(html, "html.parser")
+
+    parser_div = soup.find("div", class_="mw-parser-output")
+    if not parser_div:
+        return extracted
+
+    for noise in parser_div.find_all(
+        ["div", "table", "span"],
+        class_=["navbox", "reflist", "infobox", "toc", "mw-editsection", "hatnote"]
+    ):
+        noise.decompose()
+
+    for tag in parser_div.find_all(["h2", "h3", "a", "b"]):
+        text = tag.get_text(strip=True)
+        if (
+            2 <= len(text) <= 8
+            and text not in ignore_words
+            and re.fullmatch(r"[\u4e00-\u9fff]+", text)
+            and re.search(risk_roots, text)
+        ):
+            extracted.add(text)
+
+    for li in parser_div.find_all("li"):
+        raw_text = li.get_text(" ", strip=True)
+        phrases = re.split(r"[、，,：:。；;（）()\[\]\s]+", raw_text)
+        for phrase in phrases:
+            phrase = phrase.strip()
+            if (
+                2 <= len(phrase) <= 8
+                and phrase not in ignore_words
+                and re.fullmatch(r"[\u4e00-\u9fff]+", phrase)
+                and re.search(risk_roots, phrase)
+            ):
+                extracted.add(phrase)
+
+    return extracted
+
+
+def fetch_external_bad_words() -> list:
+    """純記憶體爬取維基百科防詐詞庫（不寫入本地 JSON 檔），並內建保底防詐詞彙"""
+    word_pool = {
+        "飆股", "帶單", "穩賺", "被動收入", "翻倍", "老師帶",
+        "高獲利", "免本金", "日領", "代操", "出金",
+        "加賴", "加Line", "點主頁", "看簡介", "私訊領取", "免費領取"
+    }
+
+    target_urls = [
+        "https://zh.wikipedia.org/wiki/網路詐騙",
+        "https://zh.wikipedia.org/wiki/電信詐騙"
+    ]
+    risk_roots = r"(?:騙|骗|詐|诈|釣|钓|盜|盗|駭|骇|偽|伪|假冒|賭|赌|博|賺|赚|錢|钱|幣|币|股|賴|赖|分期|中獎|中奖|洗錢|洗钱|殺豬|杀猪|龐氏|庞氏)"
+    ignore_words = {
+        "網路詐騙", "网络诈骗", "線上詐騙", "线上诈骗", "電信詐騙", "电信诈骗",
+        "詐騙集團", "诈骗集团", "防範詐騙", "防范诈骗", "反詐騙", "反诈骗"
+    }
+
+    scraped_count = 0
+    for url in target_urls:
+        try:
+            words = _scrape_single_wiki_scam_page(url, risk_roots, ignore_words)
+            word_pool.update(words)
+            scraped_count += len(words)
+        except Exception as e:
+            print(f"[提示] 爬取 {url} 略過（改用內建詞庫）：{e}")
+
+    if scraped_count > 0:
+        print(f"  -> 已即時從維基百科萃取並載入 {scraped_count} 個外部詞彙至記憶體！")
+
+    return sorted(list(word_pool))
+
+
+def _fetch_full_thread_replies(api_key: str, parent_id: str) -> list:
+    """當某則主留言底下的回覆超過 5 則時，呼叫 comments.list 完整抓出所有樓中樓回覆"""
+    replies = []
+    next_token = None
+    base_url = "https://www.googleapis.com/youtube/v3/comments"
+
+    while True:
+        params = {
+            "part": "snippet",
+            "parentId": parent_id,
+            "maxResults": 100,
+            "textFormat": "plainText",
+            "key": api_key
+        }
+        if next_token:
+            params["pageToken"] = next_token
+
+        url = f"{base_url}?{urllib.parse.urlencode(params)}"
+        req = urllib.request.urlopen(url, timeout=15)
+        data = json.loads(req.read().decode("utf-8"))
+
+        for item in data.get("items", []):
+            snip = item["snippet"]
+            replies.append({
+                "author": snip.get("authorDisplayName", "Unknown"),
+                "channel_id": snip.get("authorChannelId", {}).get("value", ""),
+                "text": snip.get("textDisplay", "")
+            })
+
+        next_token = data.get("nextPageToken")
+        if not next_token:
+            break
+
+    return replies
+
+
+def fetch_all_comments_native(api_key: str, video_id: str, max_pages: int = 20) -> list:
+    """呼叫 YouTube Data API v3 抓取所有分頁留言，並自動補齊超過 5 則的完整樓中樓回覆"""
+    all_comments = []
+    next_page_token = None
+    page_count = 0
+    base_url = "https://www.googleapis.com/youtube/v3/commentThreads"
+
+    while page_count < max_pages:
+        params = {
+            "part": "snippet,replies",
+            "videoId": video_id,
+            "maxResults": 100,
+            "textFormat": "plainText",
+            "key": api_key
+        }
+        if next_page_token:
+            params["pageToken"] = next_page_token
+
+        url = f"{base_url}?{urllib.parse.urlencode(params)}"
+        req = urllib.request.urlopen(url, timeout=15)
+        response = json.loads(req.read().decode("utf-8"))
+
+        for item in response.get("items", []):
+            top_comment = item["snippet"]["topLevelComment"]
+            top_id = top_comment["id"]
+            top_snippet = top_comment["snippet"]
+            total_reply_count = item["snippet"].get("totalReplyCount", 0)
+
+            all_comments.append({
+                "author": top_snippet.get("authorDisplayName", "Unknown"),
+                "channel_id": top_snippet.get("authorChannelId", {}).get("value", ""),
+                "text": top_snippet.get("textDisplay", "")
+            })
+
+            embedded_replies = item.get("replies", {}).get("comments", [])
+            if total_reply_count > len(embedded_replies):
+                full_replies = _fetch_full_thread_replies(api_key, top_id)
+                all_comments.extend(full_replies)
+            else:
+                for reply in embedded_replies:
+                    rep_snippet = reply["snippet"]
+                    all_comments.append({
+                        "author": rep_snippet.get("authorDisplayName", "Unknown"),
+                        "channel_id": rep_snippet.get("authorChannelId", {}).get("value", ""),
+                        "text": rep_snippet.get("textDisplay", "")
+                    })
+
+        next_page_token = response.get("nextPageToken")
+        page_count += 1
+        if not next_page_token:
+            break
+
+    return all_comments
+
+
+def get_available_gemini_models(api_key: str) -> list:
+    """優先排列高速 Flash 模型（首選 gemini-3.1-flash-lite），並結合此 API Key 實際支援的模型清單"""
+    preferred_order = [
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest"
+    ]
+    try:
+        url = "https://generativelanguage.googleapis.com/v1beta/models"
+        req = urllib.request.Request(url, headers={"x-goog-api-key": api_key})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            available_set = set()
+            for m in data.get("models", []):
+                methods = m.get("supportedGenerationMethods", [])
+                name = m.get("name", "").replace("models/", "")
+                if "generateContent" in methods and "flash" in name and "tts" not in name and "image" not in name:
+                    available_set.add(name)
+
+            ordered = [m for m in preferred_order if m in available_set]
+            for m in sorted(available_set):
+                if m not in ordered:
+                    ordered.append(m)
+            return ordered if ordered else preferred_order
+    except Exception:
+        return preferred_order
+
+
+def filter_comments_with_regex_fallback(comments: list, target_keywords: list) -> tuple:
+    """降級備援模式：使用原生 Regex 進行關鍵字比對"""
+    pattern = "|".join(re.escape(k) for k in target_keywords if k)
+    malicious_comments = []
+    clean_comments = []
+
+    for c in comments:
+        match = re.search(pattern, c["text"], re.IGNORECASE)
+        if match:
+            c["matched_keyword"] = match.group(0)
+            c["ai_reason"] = "關鍵字規則直接命中"
+            malicious_comments.append(c)
+        else:
+            clean_comments.append(f"{c['author']}: {c['text']}")
+
+    return malicious_comments, clean_comments
+
+
+def analyze_and_filter_with_ai_single_call(api_key: str, comments: list, target_keywords: list) -> tuple:
+    """單次 API 呼叫同時完成全片跨繁簡語意過濾與輿情摘要，遇到逾時或配額滿均自動切換備援模型"""
+    keywords_str = "、".join(target_keywords)
+    target_comments = comments[:120]
+    formatted_list = "\n".join(
+        f"[{i}] {c['author']}: {c['text'][:120]}" for i, c in enumerate(target_comments)
+    )
+
+    response_schema = {
+        "type": "OBJECT",
+        "properties": {
+            "malicious_items": {
+                "type": "ARRAY",
+                "description": "僅列出判定為惡意或符合目標屏蔽關鍵字語意的留言項目",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "id": {"type": "INTEGER", "description": "留言編號"},
+                        "matched_concept": {"type": "STRING", "description": "命中的關鍵字概念"},
+                        "reason": {"type": "STRING", "description": "簡短判定理由（10字內）"}
+                    },
+                    "required": ["id", "matched_concept", "reason"]
+                }
+            },
+            "summary": {
+                "type": "STRING",
+                "description": "排除惡意留言後，用繁體中文條列式整理觀眾整體情緒、2~3個核心話題與一句話總結"
+            }
+        },
+        "required": ["malicious_items", "summary"]
+    }
+
+    prompt = (
+        "你是一個精準的 YouTube 留言區審查與輿情分析系統。請一次完成兩項任務：\n"
+        "【任務一：找出違規留言】\n"
+        "檢查以下留言，挑出語意符合【目標屏蔽關鍵字】的項目（僅需回傳違規項目的編號）：\n"
+        "1. 自動跨繁簡體、外語同義詞與語意概念判斷（如目標為『不尊重faker』或『爛』，出現簡體、嘲諷貶低或同義詞均算符合）。\n"
+        "2. 自動識別詐騙暗號（如『加賴』寫成『➕L1ne』）。\n"
+        "3. 排除誤殺：若網友是在「維護正面立場」、「提醒大家小心詐騙」或「正常客觀討論」，不可列入違規。\n\n"
+        "【任務二：生成淨化後輿情摘要】\n"
+        "針對其餘正常網友留言，用繁體中文條列式整理出：\n"
+        "1. 觀眾對影片的整體情緒與風向\n"
+        "2. 留言區最常討論的 2~3 個核心話題\n"
+        "3. 一句話總結觀眾回饋\n\n"
+        f"【目標屏蔽關鍵字】：{keywords_str}\n\n"
+        f"【全部留言清單】：\n{formatted_list}"
+    )
+
+    payload = json.dumps({
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": response_schema,
+            "temperature": 0.1
+        }
+    }).encode("utf-8")
+
+    models_to_try = get_available_gemini_models(api_key)
+
+    last_error = ""
+    for model_name in models_to_try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+        try:
+            print(f"  -> 正在透過 {model_name} 進行全片單次 AI 語意審查與輿情分析...")
+            req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+                parsed_json = json.loads(result["candidates"][0]["content"]["parts"][0]["text"])
+
+                malicious_map = {item["id"]: item for item in parsed_json.get("malicious_items", [])}
+                malicious_comments = []
+                clean_comments = []
+
+                for i, c in enumerate(target_comments):
+                    if i in malicious_map:
+                        info = malicious_map[i]
+                        c["matched_keyword"] = info.get("matched_concept", "AI語意命中")
+                        c["ai_reason"] = info.get("reason", "語意符合關鍵字")
+                        malicious_comments.append(c)
+                    else:
+                        clean_comments.append(f"{c['author']}: {c['text']}")
+
+                if len(comments) > 120:
+                    extra_mal, extra_clean = filter_comments_with_regex_fallback(comments[120:], target_keywords)
+                    malicious_comments.extend(extra_mal)
+                    clean_comments.extend(extra_clean)
+
+                return malicious_comments, clean_comments, parsed_json.get("summary", "無法生成摘要。")
+
+        except urllib.error.HTTPError as e:
+            last_error = f"HTTP {e.code} ({model_name})"
+            print(f"  [提示] {model_name} 暫時無法使用 (HTTP {e.code})，自動切換備援模型...")
+            continue
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {e} ({model_name})"
+            print(f"  [提示] {model_name} 連線異常 ({e})，自動切換備援模型...")
+            continue
+
+    print(f"[警告] 所有 Gemini 模型皆無法呼叫 ({last_error})，自動降級為 Regex 規則過濾模式。")
+    mal_fb, clean_fb = filter_comments_with_regex_fallback(comments, target_keywords)
+    return mal_fb, clean_fb, "[提示] 因 Gemini 連線逾時或免費版配額已滿，本次略過 AI 輿情摘要。"
+
+
+def export_blocktube_names(video_id: str, blocked_dict: dict) -> tuple:
+    """僅匯出純 @username 清單（一行一個），方便直接全選複製貼入 BlockTube 的 [Channel name] 分頁"""
+    name_lines = []
+    for info in blocked_dict.values():
+        uname = info["username"].strip()
+        if uname:
+            formatted = uname if uname.startswith("@") else f"@{uname}"
+            if formatted not in name_lines:
+                name_lines.append(formatted)
+
+    name_block = "\n".join(name_lines)
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    filename = os.path.join(script_dir, f"blocktube_names_{video_id}.txt")
+    with open(filename, "w", encoding="utf-8") as f:
+        f.write(name_block + "\n")
+
+    return filename, name_block
+
+
+def main():
+    load_local_env()
+    youtube_api_key = os.environ.get("YOUTUBE_API_KEY")
+    gemini_api_key = os.environ.get("GEMINI_API_KEY")
+
+    print("==================================================")
+    print("   YouTube 留言區 AI 語意淨化器 & BlockTube 名單生成器")
+    print("==================================================")
+
+    if not youtube_api_key:
+        youtube_api_key = input("請貼上您的 YouTube Data API Key: ").strip()
+    if not gemini_api_key:
+        gemini_api_key = input("請貼上您的 Gemini API Key (若無將自動降級為關鍵字模式): ").strip()
+
+    while True:
+        video_url = input("\n請貼入 YouTube 影片連結 (輸入 q 離開): ").strip()
+        if video_url.lower() == "q":
+            return
+        try:
+            video_id = extract_video_id(video_url)
+            break
+        except ValueError as e:
+            print(f"[輸入錯誤] {e}")
+
+    kw_input = input("請輸入要屏蔽的關鍵詞（支援逗號或頓號分隔，AI 將自動跨繁簡與同義詞判斷）: ").strip()
+    custom_keywords = [k.strip() for k in re.split(r"[,，、;；\"'/／]+", kw_input) if k.strip()]
+
+    use_crawler = input("是否啟用 Beautiful Soup 自動爬取維基百科防詐詞庫？(Y/N): ").strip().upper()
+    scraped_keywords = []
+    if use_crawler == "Y":
+        print("正在透過 Beautiful Soup 爬取維基百科《網路詐騙》與《電信詐騙》雙條目詞庫（純記憶體載入）...")
+        scraped_keywords = fetch_external_bad_words()
+        print(f"已載入 {len(scraped_keywords)} 個防詐參考詞彙至記憶體。")
+
+    all_keywords = list(set(custom_keywords + scraped_keywords))
+    if not all_keywords:
+        print("[錯誤] 您未輸入任何關鍵詞，程式結束。")
+        return
+
+    print(f"自訂核心關鍵詞：{custom_keywords}")
+
+    print("\n正在透過 YouTube Data API 讀取影片全部留言（含完整樓中樓展開）...")
+    try:
+        comments = fetch_all_comments_native(youtube_api_key, video_id)
+    except Exception as e:
+        print(f"[錯誤] 讀取 YouTube 留言失敗，請檢查 API Key 或影片權限：{e}")
+        return
+
+    print(f"共讀取到 {len(comments)} 則公開留言（含完整樓中樓回覆）。")
+
+    if gemini_api_key:
+        print("\n[AI 單次全片過濾模式] 正在呼叫 Gemini 同步進行跨繁簡語意比對與輿情摘要...")
+        malicious_comments, clean_comments, summary = analyze_and_filter_with_ai_single_call(
+            gemini_api_key, comments, all_keywords
+        )
+    else:
+        print("\n[規則降級模式] 未設定 Gemini Key，改用原生 Regex 進行關鍵字比對...")
+        malicious_comments, clean_comments = filter_comments_with_regex_fallback(comments, all_keywords)
+        summary = "[提示] 未設定 GEMINI_API_KEY，略過 AI 輿情摘要功能。"
+
+    blocked_accounts = {}
+    for m in malicious_comments:
+        cid = m["channel_id"] or m["author"]
+        if cid and cid not in blocked_accounts:
+            blocked_accounts[cid] = {
+                "username": m["author"],
+                "matched_concept": m.get("matched_keyword", "關鍵字命中"),
+                "ai_reason": m.get("ai_reason", "")
+            }
+
+    print("\n--------------------------------------------------")
+    print(f"過濾完成！保留 {len(clean_comments)} 則正常留言，確認攔截 {len(blocked_accounts)} 位惡意用戶。")
+    if blocked_accounts:
+        out_file, name_block = export_blocktube_names(video_id, blocked_accounts)
+        print(f"\n[已儲存純文字名單]：{out_file}")
+        print("\n--- 複製下方帳號貼入 BlockTube [Channel name] 分頁 ---")
+        print(name_block)
+        print("----------------------------------------------------")
+        print("※ 貼上後點擊下方 [✓ SAVE] 按鈕，回 YouTube 按 F5 即可生效。")
+    else:
+        print("太棒了！這支影片沒有發現符合屏蔽條件的惡意帳號。")
+
+    print("\n--------------------------------------------------")
+    print("【AI 輿情摘要報告】")
+    print(summary)
+    print("==================================================")
+
+
+if __name__ == "__main__":
+    main()
