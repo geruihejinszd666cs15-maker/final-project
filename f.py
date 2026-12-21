@@ -356,7 +356,7 @@ def analyze_and_filter_with_ai_single_call(api_key: str, comments: list, target_
 
                 malicious_map = {item["id"]: item for item in parsed_json.get("malicious_items", [])}
                 malicious_comments = []
-                clean_comments = []
+                unflagged_comments = []
 
                 for i, c in enumerate(target_comments):
                     if i in malicious_map:
@@ -365,7 +365,16 @@ def analyze_and_filter_with_ai_single_call(api_key: str, comments: list, target_
                         c["ai_reason"] = info.get("reason", "語意符合關鍵字")
                         malicious_comments.append(c)
                     else:
-                        clean_comments.append(f"{c['author']}: {c['text']}")
+                        unflagged_comments.append(c)
+
+                # Regex 雙軌補強：補抓 AI 遺漏但明確命中關鍵詞的留言
+                if unflagged_comments:
+                    regex_mal, clean_comments = filter_comments_with_regex_fallback(
+                        unflagged_comments, target_keywords
+                    )
+                    malicious_comments.extend(regex_mal)
+                else:
+                    clean_comments = []
 
                 if len(comments) > 120:
                     extra_mal, extra_clean = filter_comments_with_regex_fallback(comments[120:], target_keywords)
@@ -462,10 +471,12 @@ def main():
         malicious_comments, clean_comments, summary = analyze_and_filter_with_ai_single_call(
             gemini_api_key, comments, all_keywords
         )
+        
     else:
         print("\n[規則降級模式] 未設定 Gemini Key，改用原生 Regex 進行關鍵字比對...")
         malicious_comments, clean_comments = filter_comments_with_regex_fallback(comments, all_keywords)
         summary = "[提示] 未設定 GEMINI_API_KEY，略過 AI 輿情摘要功能。"
+        
 
     blocked_accounts = {}
     for m in malicious_comments:
