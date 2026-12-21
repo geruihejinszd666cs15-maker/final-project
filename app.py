@@ -3,9 +3,9 @@ import re
 import json
 import pandas as pd
 import streamlit as st
-import f  # 直接沿用你原本的 f.py
+import f  # 直接沿用f.py
 
-# 自動嘗試載入本機同資料夾下的 .env（若有）
+# 自動載入.env
 f.load_local_env()
 
 st.set_page_config(
@@ -13,7 +13,7 @@ st.set_page_config(
     layout="wide"
 )
 
-# 超過此字數的留言會在表格中自動摺疊，並出現在下方展開區
+# 超過40個字元的留言會在表格中自動摺疊，並出現在下方展開區
 TRUNCATE_LIMIT = 40
 
 # ---------------- 快取函式（避免重複打 API 或爬蟲） ----------------

@@ -16,13 +16,17 @@ except ImportError:
 
 
 def load_local_env(filepath=".env"):
+    if not os.path.isabs(filepath):
+        filepath = os.path.join(os.path.dirname(os.path.abspath(__file__)), filepath)
     if os.path.exists(filepath):
-        with open(filepath, "r", encoding="utf-8") as f:
+        with open(filepath, "r", encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith("#") and "=" in line:
                     key, val = line.split("=", 1)
-                    os.environ.setdefault(key.strip(), val.strip().strip('"').strip("'"))
+                    key = key.strip()
+                    if not os.environ.get(key):
+                        os.environ[key] = val.strip().strip('"').strip("'")
 
 
 def extract_video_id(url: str):
@@ -256,7 +260,7 @@ def get_available_gemini_models(api_key: str) -> list:
 
 
 def filter_comments_with_regex_fallback(comments: list, target_keywords: list) -> tuple:
-    """降級備援模式：使用原生 Regex 進行關鍵字比對"""
+    """降級備援模式"""
     pattern = "|".join(re.escape(k) for k in target_keywords if k)
     malicious_comments = []
     clean_comments = []
@@ -274,7 +278,7 @@ def filter_comments_with_regex_fallback(comments: list, target_keywords: list) -
 
 
 def analyze_and_filter_with_ai_single_call(api_key: str, comments: list, target_keywords: list) -> tuple:
-    """單次 API 呼叫同時完成全片跨繁簡語意過濾與輿情摘要，遇到逾時或配額滿均自動切換備援模型"""
+    """單次跨繁簡語意過濾與輿情摘要，遇到逾時或配額滿均自動切換備援模型"""
     keywords_str = "、".join(target_keywords)
     target_comments = comments[:120]
     formatted_list = "\n".join(
@@ -306,22 +310,23 @@ def analyze_and_filter_with_ai_single_call(api_key: str, comments: list, target_
     }
 
     prompt = (
-        "你是一個精準的 YouTube 留言區審查與輿情分析系統。請一次完成兩項任務：\n"
-        "【任務一：找出違規留言】\n"
-        "檢查以下留言，挑出符合【目標屏蔽關鍵字】或屬於下列違規行為的項目（僅需回傳違規項目的編號）：\n"
-        "1. 目標關鍵字語意：自動跨繁簡體、外語同義詞與語意概念判斷（如目標為『垃圾』或『爛』，出現簡體、嘲諷貶低或同義詞均算符合）。\n"
-        "2. 詐騙與導流：誘導點擊主頁／連結、加 Line/TG/WhatsApp/微信、宣稱穩賺不賠、代操、刷單、免費領飆股或空投等（含諧音與符號變形，如『➕L1ne』、『加 賴』、『加V』）。\n"
-        "3. 垃圾廣告與推銷：與影片主題無關的賣貨、優惠碼、拉群、機器人重複洗版宣傳。\n"
-        "4. 仇恨、歧視與惡意攻擊：針對個人或特定族群（種族、性別、國籍、宗教、身心障礙等）的侮辱、貶低、煽動對立或惡意人身攻擊。\n"
-        "5. 排除誤殺：若網友是在「維護正面立場」、「提醒大家小心詐騙」、「理性批評影片內容」或「正常客觀討論」，不可列入違規。\n\n"
-        "【任務二：生成淨化後輿情摘要】\n"
-        "針對其餘正常網友留言，用繁體中文條列式整理出：\n"
-        "1. 觀眾對影片的整體情緒與風向\n"
-        "2. 留言區最常討論的 2~3 個核心話題\n"
-        "3. 一句話總結觀眾回饋\n\n"
-        f"【目標屏蔽關鍵字】：{keywords_str}\n\n"
-        f"【全部留言清單】：\n{formatted_list}"
-    )
+    "你是一個精準的 YouTube 留言區審查與輿情分析系統。請一次完成兩項任務：\n"
+    "【任務一：找出違規留言】\n"
+    "檢查以下留言，挑出符合【目標屏蔽關鍵字】或屬於下列違規行為的項目（僅需回傳違規項目的編號）：\n"
+    "1. 目標關鍵字語意：自動跨繁簡體、外語同義詞與語意概念判斷（如目標為『垃圾』或『爛』，出現簡體、嘲諷貶低或同義詞均算符合）。\n"
+    "2. 詐騙與導流：誘導點擊主頁／連結、加 Line/TG/WhatsApp/微信、宣稱穩賺不賠、代操、刷單、免費領飆股或空投等（含諧音與符號變形，如『➕L1ne』、『加 賴』、『加V』）。\n"
+    "3. 垃圾廣告與推銷：與影片主題無關的賣貨、優惠碼、拉群、機器人重複洗版宣傳。\n"
+    "4. 色情、成人與不當引流：即使沒有附帶連結或聯絡方式，只要出現明顯的成人影片（AV）片單預告、片商／女優宣傳、露骨或性暗示標題描述（如禁慾、下藥、誘惑、潛規則等），皆算違規。\n"
+    "5. 仇恨、歧視與惡意攻擊：針對個人或特定族群的侮辱、貶低、煽動對立或惡意人身攻擊；**即使沒有髒話、且夾帶客套話或推測語氣（如『有一說一』、『感覺不知道是智商有問題』），只要實質在貶低他人智力、人格或進行陰陽怪氣的嘲諷，仍應判定為違規**。\n"
+    "6. 排除誤殺：僅在網友是在「維護正面立場」、「提醒大家小心詐騙」、「針對事件或作品本身的理性批評（不攻擊個人智商或人格）」或「正常客觀討論」時，才不可列入違規。\n\n"
+    "【任務二：生成淨化後輿情摘要】\n"
+    "針對其餘正常網友留言，用繁體中文條列式整理出：\n"
+    "1. 觀眾對影片的整體情緒與風向\n"
+    "2. 留言區最常討論的 2~3 個核心話題\n"
+    "3. 一句話總結觀眾回饋\n\n"
+    f"【目標屏蔽關鍵字】：{keywords_str}\n\n"
+    f"【全部留言清單】：\n{formatted_list}"
+)
 
     payload = json.dumps({
         "contents": [{"parts": [{"text": prompt}]}],
@@ -428,7 +433,7 @@ def main():
     use_crawler = input("是否啟用 Beautiful Soup 自動爬取維基百科防詐詞庫？(Y/N): ").strip().upper()
     scraped_keywords = []
     if use_crawler == "Y":
-        print("正在透過 Beautiful Soup 爬取維基百科《網路詐騙》與《電信詐騙》雙條目詞庫（純記憶體載入）...")
+        print("正在透過 Beautiful Soup 爬取維基百科五個防詐條目詞庫（純記憶體載入）...")
         scraped_keywords = fetch_external_bad_words()
         print(f"已載入 {len(scraped_keywords)} 個防詐參考詞彙至記憶體。")
 
