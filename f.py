@@ -277,14 +277,12 @@ def filter_comments_with_regex_fallback(comments: list, target_keywords: list) -
     return malicious_comments, clean_comments
 
 
-def analyze_and_filter_with_ai_single_call(api_key: str, comments: list, target_keywords: list) -> tuple:
-    """單次跨繁簡語意過濾與輿情摘要，遇到逾時或配額滿均自動切換備援模型"""
+def analyze_and_filter_with_ai_single_call(
+    api_key: str, comments: list, target_keywords: list, batch_size: int = 100
+) -> tuple:
+    """分批進行跨繁簡語意過濾與輿情摘要，遇到逾時或配額滿均自動切換備援模型"""
     keywords_str = "、".join(target_keywords)
-    target_comments = comments[:120]
-    formatted_list = "\n".join(
-        f"[{i}] {c['author']}: {' '.join(c['text'].split())[:500]}"
-        for i, c in enumerate(target_comments)
-    )
+    models_to_try = get_available_gemini_models(api_key)
 
     response_schema = {
         "type": "OBJECT",
@@ -313,88 +311,116 @@ def analyze_and_filter_with_ai_single_call(api_key: str, comments: list, target_
         "required": ["malicious_items", "summary"]
     }
 
-    prompt = (
-        "你是一個精準的 YouTube 留言區審查與輿情分析系統。請一次完成兩項任務：\n"
-        "【任務一：找出違規留言】\n"
-        "檢查以下留言，挑出符合【目標屏蔽關鍵字】或屬於下列任一違規行為的項目（每筆都要填入 id、matched_concept 與 reason）：\n"
-        "1. 目標關鍵字語意：自動跨繁簡體、外語同義詞與語意概念判斷（如目標為『垃圾』或『爛』，出現簡體、嘲諷貶低或同義詞均算符合）。\n"
-        "2. 詐騙與導流：誘導點擊主頁／連結、加 Line/TG/WhatsApp/微信、宣稱穩賺不賠、代操、刷單、免費領飆股或空投等（含諧音與符號變形，如『➕L1ne』、『加 賴』、『加V』）。\n"
-        "3. 垃圾廣告與推銷：與影片主題無關的賣貨、優惠碼、拉群、機器人重複洗版宣傳。\n"
-        "4. 色情、成人與不當引流：即使沒有附帶連結或聯絡方式，只要出現明顯的成人影片（AV）片單預告、片商／女優宣傳、露骨或性暗示標題描述（如禁慾、下藥、誘惑、潛規則等），皆算違規。\n"
-        "5. 仇恨、歧視與惡意攻擊：針對個人或特定族群的侮辱、貶低、煽動對立或惡意人身攻擊；即使沒有髒話、且夾帶客套話或推測語氣（如『有一說一』、『感覺不知道是智商有問題』），只要實質在貶低他人智力、人格或進行陰陽怪氣的嘲諷，仍應判定為違規。\n"
-        "6. 排除誤殺：僅在網友是在「維護正面立場」、「提醒大家小心詐騙」、「針對事件或作品本身的理性批評（不攻擊個人智商或人格）」或「正常客觀討論」時，才不可列入違規。\n\n"
-        "【任務二：生成淨化後輿情摘要】\n"
-        "針對其餘正常網友留言，用繁體中文條列式整理出：\n"
-        "1. 觀眾對影片的整體情緒與風向\n"
-        "2. 留言區最常討論的 2~3 個核心話題\n"
-        "3. 一句話總結觀眾回饋\n\n"
-        f"【目標屏蔽關鍵字】：{keywords_str}\n\n"
-        f"【全部留言清單】：\n{formatted_list}"
-    )
+    total_comments = len(comments)
+    total_batches = (total_comments + batch_size - 1) // batch_size
 
-    payload = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "responseSchema": response_schema,
-            "temperature": 0.1
-        }
-    }).encode("utf-8")
+    all_malicious = []
+    all_clean = []
+    batch_summaries = []
 
-    models_to_try = get_available_gemini_models(api_key)
+    for batch_idx in range(total_batches):
+        start = batch_idx * batch_size
+        end = min(start + batch_size, total_comments)
+        batch = comments[start:end]
 
-    last_error = ""
-    for model_name in models_to_try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
-        try:
-            print(f"  -> 正在透過 {model_name} 進行全片單次 AI 語意審查與輿情分析...")
-            req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                result = json.loads(resp.read().decode("utf-8"))
-                parsed_json = json.loads(result["candidates"][0]["content"]["parts"][0]["text"])
+        print(f"\n  [批次 {batch_idx + 1}/{total_batches}] 正在審查第 {start + 1}～{end} 則留言...")
 
-                malicious_map = {item["id"]: item for item in parsed_json.get("malicious_items", [])}
-                malicious_comments = []
-                unflagged_comments = []
+        formatted_list = "\n".join(
+            f"[{i}] {c['author']}: {' '.join(c['text'].split())[:500]}"
+            for i, c in enumerate(batch)
+        )
 
-                for i, c in enumerate(target_comments):
-                    if i in malicious_map:
-                        info = malicious_map[i]
-                        c["matched_keyword"] = info.get("matched_concept", "AI語意命中")
-                        c["ai_reason"] = info.get("reason", "語意符合關鍵字")
-                        malicious_comments.append(c)
-                    else:
-                        unflagged_comments.append(c)
+        prompt = (
+            "你是一個精準的 YouTube 留言區審查與輿情分析系統。請一次完成兩項任務：\n"
+            "【任務一：找出違規留言】\n"
+            "檢查以下留言，挑出符合【目標屏蔽關鍵字】或屬於下列任一違規行為的項目（每筆都要填入 id、matched_concept 與 reason）：\n"
+            "1. 目標關鍵字語意：自動跨繁簡體、外語同義詞與語意概念判斷（如目標為『垃圾』或『爛』，出現簡體、嘲諷貶低或同義詞均算符合）。\n"
+            "2. 詐騙與導流：誘導點擊主頁／連結、加 Line/TG/WhatsApp/微信、宣稱穩賺不賠、代操、刷單、免費領飆股或空投等（含諧音與符號變形，如『➕L1ne』、『加 賴』、『加V』）。\n"
+            "3. 垃圾廣告與推銷：與影片主題無關的賣貨、優惠碼、拉群、機器人重複洗版宣傳。\n"
+            "4. 色情、成人與不當引流：即使沒有附帶連結或聯絡方式，只要出現明顯的成人影片（AV）片單預告、片商／女優宣傳、露骨或性暗示標題描述（如禁慾、下藥、誘惑、潛規則等），皆算違規。\n"
+            "5. 仇恨、歧視與惡意攻擊：針對個人或特定族群的侮辱、貶低、煽動對立或惡意人身攻擊；即使沒有髒話、且夾帶客套話或推測語氣（如『有一說一』、『感覺不知道是智商有問題』），只要實質在貶低他人智力、人格或進行陰陽怪氣的嘲諷，仍應判定為違規。\n"
+            "6. 排除誤殺：僅在網友是在「維護正面立場」、「提醒大家小心詐騙」、「針對事件或作品本身的理性批評（不攻擊個人智商或人格）」或「正常客觀討論」時，才不可列入違規。\n\n"
+            "【任務二：生成淨化後輿情摘要】\n"
+            "針對其餘正常網友留言，用繁體中文條列式整理出：\n"
+            "1. 觀眾對影片的整體情緒與風向\n"
+            "2. 留言區最常討論的 2~3 個核心話題\n"
+            "3. 一句話總結觀眾回饋\n\n"
+            f"【目標屏蔽關鍵字】：{keywords_str}\n\n"
+            f"【本批留言清單】：\n{formatted_list}"
+        )
 
-                # Regex 雙軌補強：補抓 AI 遺漏但明確命中關鍵詞的留言
-                if unflagged_comments:
-                    regex_mal, clean_comments = filter_comments_with_regex_fallback(
-                        unflagged_comments, target_keywords
-                    )
-                    malicious_comments.extend(regex_mal)
-                else:
-                    clean_comments = []
+        payload = json.dumps({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseSchema": response_schema,
+                "temperature": 0.1
+            }
+        }).encode("utf-8")
 
-                if len(comments) > 120:
-                    extra_mal, extra_clean = filter_comments_with_regex_fallback(comments[120:], target_keywords)
-                    malicious_comments.extend(extra_mal)
-                    clean_comments.extend(extra_clean)
+        batch_success = False
+        last_error = ""
 
-                return malicious_comments, clean_comments, parsed_json.get("summary", "無法生成摘要。")
+        for model_name in models_to_try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+            headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+            try:
+                print(f"    -> 透過 {model_name} 進行語意審查...")
+                req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=90) as resp:
+                    result = json.loads(resp.read().decode("utf-8"))
+                    parsed_json = json.loads(result["candidates"][0]["content"]["parts"][0]["text"])
 
-        except urllib.error.HTTPError as e:
-            last_error = f"HTTP {e.code} ({model_name})"
-            print(f"  [提示] {model_name} 暫時無法使用 (HTTP {e.code})，自動切換備援模型...")
-            continue
-        except Exception as e:
-            last_error = f"{type(e).__name__}: {e} ({model_name})"
-            print(f"  [提示] {model_name} 連線異常 ({e})，自動切換備援模型...")
-            continue
+                    malicious_map = {item["id"]: item for item in parsed_json.get("malicious_items", [])}
+                    unflagged_comments = []
 
-    print(f"[警告] 所有 Gemini 模型皆無法呼叫 ({last_error})，自動降級為 Regex 規則過濾模式。")
-    mal_fb, clean_fb = filter_comments_with_regex_fallback(comments, target_keywords)
-    return mal_fb, clean_fb, "[提示] 因 Gemini 連線逾時或免費版配額已滿，本次略過 AI 輿情摘要。"
+                    for i, c in enumerate(batch):
+                        if i in malicious_map:
+                            info = malicious_map[i]
+                            c["matched_keyword"] = info.get("matched_concept", "AI語意命中")
+                            c["ai_reason"] = info.get("reason", "語意符合關鍵字")
+                            all_malicious.append(c)
+                        else:
+                            unflagged_comments.append(c)
+
+                    # Regex 雙軌補強：補抓本批 AI 遺漏但明確命中關鍵詞的留言
+                    if unflagged_comments:
+                        regex_mal, batch_clean = filter_comments_with_regex_fallback(
+                            unflagged_comments, target_keywords
+                        )
+                        all_malicious.extend(regex_mal)
+                        all_clean.extend(batch_clean)
+
+                    summary_text = parsed_json.get("summary", "").strip()
+                    if summary_text:
+                        batch_summaries.append((batch_idx + 1, summary_text))
+
+                    batch_success = True
+                    break
+
+            except urllib.error.HTTPError as e:
+                last_error = f"HTTP {e.code} ({model_name})"
+                print(f"    [提示] {model_name} 暫時無法使用 (HTTP {e.code})，自動切換備援模型...")
+                continue
+            except Exception as e:
+                last_error = f"{type(e).__name__}: {e} ({model_name})"
+                print(f"    [提示] {model_name} 連線異常 ({e})，自動切換備援模型...")
+                continue
+
+        if not batch_success:
+            print(f"    [警告] 第 {batch_idx + 1} 批所有模型皆無法呼叫 ({last_error})，本批自動降級為 Regex 過濾。")
+            mal_fb, clean_fb = filter_comments_with_regex_fallback(batch, target_keywords)
+            all_malicious.extend(mal_fb)
+            all_clean.extend(clean_fb)
+
+    if not batch_summaries:
+        final_summary = "[提示] 因 Gemini 連線逾時或免費版配額已滿，本次略過 AI 輿情摘要。"
+    elif len(batch_summaries) == 1:
+        final_summary = batch_summaries[0][1]
+    else:
+        final_summary = "\n\n".join(f"【第 {idx} 批摘要】\n{text}" for idx, text in batch_summaries)
+
+    return all_malicious, all_clean, final_summary
 
 
 def export_blocktube_names(video_id: str, blocked_dict: dict) -> tuple:
@@ -485,7 +511,8 @@ def main():
             blocked_accounts[cid] = {
                 "username": m["author"],
                 "matched_concept": m.get("matched_keyword", "關鍵字命中"),
-                "ai_reason": m.get("ai_reason", "")
+                "ai_reason": m.get("ai_reason", ""),
+                "text": m.get("text", "")
             }
 
     print("\n--------------------------------------------------")
@@ -497,6 +524,12 @@ def main():
         print(name_block)
         print("----------------------------------------------------")
         print("※ 貼上後點擊下方 [✓ SAVE] 按鈕，回 YouTube 按 F5 即可生效。")
+        print("\n--- 被攔截帳號的留言明細 ---")
+        for cid, info in blocked_accounts.items():
+            clean_text = " ".join(info["text"].split())  # 壓平換行方便閱讀
+            print(f"帳號：{info['username']} ｜類型：{info['matched_concept']} ｜理由：{info['ai_reason']}")
+            print(f"內容：{clean_text}\n")
+        print("----------------------------")
     else:
         print("太棒了！這支影片沒有發現符合屏蔽條件的惡意帳號。")
 
